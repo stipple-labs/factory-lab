@@ -39,7 +39,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.FACTORY_PAT }}
         run: |
-          gh issue view "$ISSUE_NUMBER" --comments > /tmp/ticket.md
+          gh issue view "$ISSUE_NUMBER" --json title,body,comments > /tmp/ticket.md
           cat /tmp/ticket.md
 
       - name: Set up Node.js 22
@@ -98,6 +98,7 @@ jobs:
           fi
           PR_URL=$(gh pr create --draft --head "$BRANCH" --base main --title "$ISSUE_TITLE" --body-file "$BODY_FILE")
           gh issue comment "$ISSUE_NUMBER" --body "Draft PR opened: ${PR_URL} (Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+          gh pr edit "$PR_URL" --add-label "agent:review"
           gh issue edit "$ISSUE_NUMBER" --remove-label "agent:in-progress"
 
       - name: Mark blocked on failure
@@ -105,5 +106,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.FACTORY_PAT }}
         run: |
+          gh pr edit "$PR_URL" --add-label "agent:review"
           gh issue edit "$ISSUE_NUMBER" --remove-label "agent:in-progress" --add-label "agent:blocked"
           gh issue comment "$ISSUE_NUMBER" --body "Implementer run failed. Inspect logs: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
