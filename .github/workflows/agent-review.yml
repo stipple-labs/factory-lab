@@ -1,0 +1,117 @@
+name: Agent - Review A Pull Request
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    if: github.event.label.name == 'agent:review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      BRANCH: ${{ github.event.pull_request.head.ref }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+
+    steps:
+      - name: Checkout PR branch (full history for diff vs base)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Transition labels to agent:in-progress
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+        run: |
+          gh pr edit "$PR_NUMBER" --remove-label "agent:review" --add-label "agent:in-progress"
+
+      - name: Configure git & read PR spec context
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+        run: |
+          git config user.name "factory-reviewer-bot"
+          git config user.email "factory-reviewer-bot@users.noreply.github.com"
+          git fetch origin "$BASE_REF"
+          gh pr view "$PR_NUMBER" --comments > /tmp/review-spec.md
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install project deps & Pi coding agent
+        run: |
+          npm ci
+          npm install -g @mariozechner/pi-coding-agent
+          if ! pi --list-models 2>/dev/null | grep -q "gemini-4-neon"; then
+            mkdir -p ~/.pi/agent
+            cat > ~/.pi/agent/models.json <<'JSON'
+          {
+            "providers": {
+              "google": {
+                "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+                "api": "google-generative-ai",
+                "apiKey": "$GEMINI_API_KEY",
+                "models": [
+                  {
+                    "id": "gemini-4-neon",
+                    "name": "Gemini 4 Neon",
+                    "inputTokenLimit": 1048576,
+                    "outputTokenLimit": 65536
+                  }
+                ]
+              }
+            }
+          }
+          JSON
+          fi
+
+      - name: Review the PR (ONLY GEMINI_API_KEY exposed here!)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: npx tsx .sandcastle/agent-workflows/review/review.ts
+
+      - name: Push any reviewer fixes, post review & mark PR Ready
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+          FACTORY_PAT: ${{ secrets.FACTORY_PAT }}
+        run: |
+          # Push if reviewer committed fixes
+          if [ "$(git rev-list --count "origin/${BRANCH}..HEAD")" -gt 0 ]; then
+            git push "https://x-access-token:${FACTORY_PAT}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:$BRANCH"
+          fi
+
+          SUMMARY=$(jq -r '.summary' /tmp/review-output.json)
+          APPROVED=$(jq -r '.approved' /tmp/review-output.json)
+          COMMENTS_MD=$(jq -r '.comments[] | "- `\(.path):\(.line)` — \(.body)"' /tmp/review-output.json)
+
+          {
+            echo "## Automated Factory Review (Approved: \`${APPROVED}\`)"
+            echo ""
+            echo "${SUMMARY}"
+            if [ -n "$COMMENTS_MD" ]; then
+              echo ""
+              echo "### Notes for Human Reviewer"
+              echo "${COMMENTS_MD}"
+            fi
+            echo ""
+            echo "_Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}_"
+          } > /tmp/review-comment.md
+
+          gh pr comment "$PR_NUMBER" --body-file /tmp/review-comment.md
+          gh pr ready "$PR_NUMBER" || true
+          gh pr edit "$PR_NUMBER" --remove-label "agent:in-progress"
+
+      - name: Mark blocked on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+        run: |
+          gh pr edit "$PR_NUMBER" --remove-label "agent:in-progress" --add-label "agent:blocked"
+          gh pr comment "$PR_NUMBER" --body "Reviewer run failed. Inspect logs: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
