@@ -1,7 +1,7 @@
 name: Agent - Review A Pull Request
 
 on:
-  pull_request_target:
+  pull_request:
     types: [labeled]
 
 permissions:
@@ -38,7 +38,6 @@ jobs:
           git config user.name "factory-reviewer-bot"
           git config user.email "factory-reviewer-bot@users.noreply.github.com"
           git fetch origin "$BASE_REF"
-          git checkout origin/main -- .sandcastle/agent-workflows
           gh pr view "$PR_NUMBER" --comments > /tmp/review-spec.md
 
       - name: Set up Node.js 22
