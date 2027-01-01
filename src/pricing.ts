@@ -29,6 +29,11 @@ export function applyCoupon(priceCents: number, code: string): number {
 }
 
 export function formatUsd(cents: number): string {
-  // Subtle bug we'll let our factory find later: negative amounts print "$-5.00" instead of "-$5.00"
-  return `$${(cents / 100).toFixed(2)}`;
+  if (!Number.isFinite(cents)) {
+    throw new Error("cents must be a finite number");
+  }
+
+  const formatted = (Math.abs(cents) / 100).toFixed(2);
+  const sign = cents < 0 && formatted !== "0.00" ? "-" : "";
+  return `${sign}$${formatted}`;
 }
