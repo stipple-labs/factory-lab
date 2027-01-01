@@ -1,0 +1,109 @@
+name: Agent - Implement A Ticket
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  implement:
+    if: github.event.label.name == 'agent:implement'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ISSUE_NUMBER: ${{ github.event.issue.number }}
+      ISSUE_TITLE: ${{ github.event.issue.title }}
+      BRANCH: agent/issue-${{ github.event.issue.number }}
+
+    steps:
+      - name: Checkout repo (no token persisted in .git/config)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Transition labels to agent:in-progress
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --remove-label "agent:implement" --add-label "agent:in-progress"
+
+      - name: Create working branch
+        run: |
+          git config user.name "factory-bot"
+          git config user.email "factory-bot@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+
+      - name: Read ticket into /tmp/ticket.md
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+        run: |
+          gh issue view "$ISSUE_NUMBER" --comments > /tmp/ticket.md
+          cat /tmp/ticket.md
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install project deps & Pi coding agent
+        run: |
+          npm ci
+          npm install -g @mariozechner/pi-coding-agent
+          if ! pi --list-models 2>/dev/null | grep -q "gemini-4-neon"; then
+            mkdir -p ~/.pi/agent
+            cat > ~/.pi/agent/models.json <<'JSON'
+          {
+            "providers": {
+              "google": {
+                "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+                "api": "google-generative-ai",
+                "apiKey": "$GEMINI_API_KEY",
+                "models": [
+                  {
+                    "id": "gemini-4-neon",
+                    "name": "Gemini 4 Neon",
+                    "inputTokenLimit": 1048576,
+                    "outputTokenLimit": 65536
+                  }
+                ]
+              }
+            }
+          }
+          JSON
+          fi
+
+      - name: Build the ticket (ONLY GEMINI_API_KEY exposed here!)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: npx tsx .sandcastle/agent-workflows/implement/implement.ts
+
+      - name: Verify commits & open Draft PR
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+          FACTORY_PAT: ${{ secrets.FACTORY_PAT }}
+        run: |
+          COMMITS=$(git rev-list --count origin/main..HEAD)
+          if [ "$COMMITS" -eq 0 ]; then
+            echo "Agent made 0 commits!" >&2
+            exit 1
+          fi
+          git push --force-with-lease "https://x-access-token:${FACTORY_PAT}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:$BRANCH"
+          BODY_FILE="/tmp/pr-body.md"
+          if [ ! -s "$BODY_FILE" ]; then
+            printf "## Summary\nAutomated implementation for #%s.\n\nCloses #%s\n" "$ISSUE_NUMBER" "$ISSUE_NUMBER" > "$BODY_FILE"
+          else
+            printf "\n\nCloses #%s\n" "$ISSUE_NUMBER" >> "$BODY_FILE"
+          fi
+          PR_URL=$(gh pr create --draft --head "$BRANCH" --base main --title "$ISSUE_TITLE" --body-file "$BODY_FILE")
+          gh issue comment "$ISSUE_NUMBER" --body "Draft PR opened: ${PR_URL} (Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+          gh issue edit "$ISSUE_NUMBER" --remove-label "agent:in-progress"
+
+      - name: Mark blocked on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --remove-label "agent:in-progress" --add-label "agent:blocked"
+          gh issue comment "$ISSUE_NUMBER" --body "Implementer run failed. Inspect logs: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
